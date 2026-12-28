@@ -1,0 +1,11 @@
+{
+  "name": "zotero-jump-paste",
+  "version": "0.2.8",
+  "private": true,
+  "scripts": {
+    "test": "node tests/test-convert.js && node tests/test-bridge.js"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}
