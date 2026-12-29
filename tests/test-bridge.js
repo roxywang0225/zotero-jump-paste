@@ -168,3 +168,45 @@ assert.strictEqual(api.pdfSelection(clipData.subarray(0,-1),direct.text), null);
 assert.strictEqual(api.pdfSelection(selectionBuffer({...direct,id:'ABCDEFGH'}),direct.text), null);
 assert.strictEqual(api.pdfSelection(selectionBuffer({...direct,type:'image'}),direct.text), null);
 console.log('ALL BRIDGE TESTS PASSED');
+
+async function testDestinations() {
+  const pick=q=>api.folderChoices(['/','科研/教材','其他'],['其他','旧'], 'Zotero Notes',q);
+  assert.deepStrictEqual(pick('').map(r=>r.folder),['Zotero Notes','其他','/','科研/教材']);
+  assert.strictEqual(pick('科教')[0].folder,'科研/教材');
+  assert.strictEqual(pick('科研/新建')[0].create,true);
+  assert.strictEqual(pick('/')[0].folder,'/');
+  for(const q of ['../escape','.obsidian/plugins','C:/test','科研/../非法','abc/NUL']) assert.deepStrictEqual(pick(q),[]);
+  const Plugin=require('../main.js');
+  const plugin=new Plugin(), files=new Map();
+  plugin.settings={};
+  plugin.app={vault:{
+    getMarkdownFiles:()=>[], getAbstractFileByPath:p=>files.get(p),
+    getAbstractFileByPathInsensitive:p=>files.get(p),
+    createFolder:p=>files.set(p,{children:[]}),
+    create:path=>{files.set(path,{path});return files.get(path);}
+  }};
+  const item={key:'TEST1234',data:{note:'<p>笔记</p>'}};
+  plugin.chooseDestination=async()=>null;
+  await plugin.pullNoteItemToVault(item,'教材');
+  assert.strictEqual(files.size,0);
+  let suggested,output;
+  plugin.chooseDestination=async name=>{suggested=name;return {folder:'科研/教材',base:'自定义'};};
+  plugin.writePulledNoteToFile=async (_,file)=>{output=file.path;};
+  plugin.saveSettings=async()=>{};
+  await plugin.pullNoteItemToVault(item,'教材');
+  assert.strictEqual(suggested,'教材 - 笔记');
+  assert(files.has('科研') && files.has('科研/教材'));
+  assert.strictEqual(output,'科研/教材/自定义.md');
+  await plugin.pullNoteItemToVault(item,'教材');
+  assert.strictEqual(output,'科研/教材/自定义 (2).md');
+  assert.deepStrictEqual(plugin.settings.recentFolders,['科研/教材']);
+  const moved={path:'其他/新名字.md'};
+  plugin.app.vault.getMarkdownFiles=()=>[moved];
+  plugin.app.metadataCache={getFileCache:()=>({frontmatter:{zotero_note:item.key}})};
+  const Modal=Object.getPrototypeOf(Plugin.prototype).constructor;
+  Modal.prototype.open=function(){this.choices.find(c=>c.value==='overwrite').onSelect();};
+  await plugin.pullNoteItemToVault(item,'教材');
+  assert.strictEqual(output,moved.path);
+  console.log('DESTINATION TESTS PASSED');
+}
+testDestinations().catch(e=>{console.error(e);process.exitCode=1;});
