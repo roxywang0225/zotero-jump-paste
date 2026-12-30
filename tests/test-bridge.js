@@ -238,3 +238,57 @@ async function testDestinations() {
   console.log('DESTINATION TESTS PASSED');
 }
 testDestinations().catch(e=>{console.error(e);process.exitCode=1;});
+
+async function testIndex() {
+  const client=new api.ZoteroLocalClient({settings:{}});
+  const data=(key,title,version=0,parentItem='')=>({key,version,data:{parentItem,itemType:'note',
+    note:'<h1>'+title+'</h1><p>preview</p><img src="data:image/png;base64,SECRET">' +
+         '<p>'+('x'.repeat(500))+'PRIVATE_TAIL</p>'}});
+  const a=data('AAAA1111','Alpha',0,'PARENT11'),b=data('BBBB2222','Beta');
+  let notes=[a,b],parentVersion=1,reads=[],parentReads=0;
+  client.noteManifest=async()=>notes.map(({key,version,data})=>({key,version,parentItem:data.parentItem}));
+  client.indexBatch=async(keys,q)=>{
+    if(q.includes('versions')) return {PARENT11:parentVersion};
+    if(q.includes('/top')) {
+      parentReads++;
+      return [{key:'PARENT11',version:parentVersion,data:{title:'Parent '+parentVersion}}];
+    }
+    reads.push(...keys);
+    return notes.filter(n=>keys.includes(n.key));
+  };
+  let cache=await client.buildIndex(null);
+  assert.equal(cache.notes[0].title,'Alpha');
+  assert.equal(cache.notes[0].preview.length,65);
+  assert(!/SECRET|PRIVATE_TAIL|base64|<img/.test(JSON.stringify(cache)));
+  assert.equal(reads.length,2);
+  reads=[];
+  cache=await client.buildIndex(cache);
+  assert.deepStrictEqual(reads,[]);
+  assert.equal(parentReads,1);
+  notes=[data(b.key,'Moved'),a];
+  cache=await client.buildIndex(cache);
+  assert.deepStrictEqual(reads,[b.key]);
+  assert.equal(cache.notes[0].title,'Moved');
+  reads=[];
+  parentVersion=2;
+  cache=await client.buildIndex(cache);
+  assert.equal(cache.parents.PARENT11.title,'Parent 2');
+  assert.deepStrictEqual(reads,[]);
+  notes=[data('CCCC3333','Third'),data(a.key,'Changed',3)];
+  cache=await client.buildIndex(cache);
+  assert.deepStrictEqual(cache.notes.map(n=>n.title),['Third','Changed']);
+  assert.deepStrictEqual(cache.parents,{});
+  const Plugin=require('../main.js'),plugin=new Plugin();
+  plugin.settings={};
+  plugin.app={loadLocalStorage:()=>cache,saveLocalStorage:(_,v)=>{cache=v;}};
+  plugin.invalidateNote(a.key);
+  reads=[];
+  await client.buildIndex(cache);
+  assert.deepStrictEqual(reads,[a.key]);
+  client.getItem=async key=>key===a.key?data(a.key,'Newest',4):null;
+  plugin.client=client;
+  assert.equal((await plugin.freshNote({summary:true,key:a.key})).version,4);
+  await assert.rejects(plugin.freshNote({summary:true,key:b.key}),/删除/);
+  console.log('INDEX TESTS PASSED');
+}
+testIndex().catch(e=>{console.error(e);process.exitCode=1;});

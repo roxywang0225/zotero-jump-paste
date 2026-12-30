@@ -775,6 +775,10 @@ function parsePageLink(href) {
 
 function extractPlainTitle(html) {
   const doc = new DOMParser().parseFromString(html || '', 'text/html');
+  return titleFromDocument(doc);
+}
+
+function titleFromDocument(doc) {
   const first = doc.body.querySelector('h1, h2, h3, p, li');
   const text = (first ? (first.textContent || '').trim() : (doc.body.textContent || '').trim()).replace(/\s+/g, ' ');
   return (text.length > 80 ? text.slice(0, 80) : text) || 'Zotero 笔记';
@@ -944,46 +948,85 @@ class ZoteroLocalClient {
     return res;
   }
 
-  async listNotes() {
-    const out = [];
-    let start = 0;
-    const limit = 100;
-    while (true) {
-      const res = await this.rawRequest(`/users/0/items?itemType=note&limit=${limit}&start=${start}&sort=dateModified&direction=desc`);
-      if (res.status !== 200) throw new Error(`读取 Zotero 笔记列表失败（HTTP ${res.status}）`);
-      const arr = res.json || JSON.parse(res.text);
-      out.push(...arr);
-      const total = Number(this.lowerHeaders(res.headers)['total-results'] || out.length);
-      if (arr.length < limit || out.length >= total) break;
-      start += limit;
+  async noteManifest() {
+    const out=[];
+    for (let start=0;;start+=100) {
+      const res=await this.rawRequest('/users/0/items?itemType=note&include=none&limit=100&sort=dateModified&direction=desc&start='+start);
+      if(res.status!==200) throw new Error('无法读取笔记版本（HTTP '+res.status+'）');
+      const items=res.json || JSON.parse(res.text);
+      for(const item of items) {
+        const up=item.links?.up?.href;
+        out.push({key:item.key,version:item.version,
+          parentItem:up?.match(/\/items\/([A-Z0-9]{8})/i)?.[1] || item.data?.parentItem || ''});
+      }
+      const total=Number(this.lowerHeaders(res.headers)['total-results']);
+      if(items.length<100 || out.length>=total) break;
     }
     return out;
   }
 
-  async noteParents(notes) {
-    const keys = [...new Set(notes.map(n => n.data.parentItem).filter(Boolean))];
-    const parents = new Map();
-    for (let i = 0; i < keys.length; i += 100) {
-      const batch = keys.slice(i, i + 100);
+  async indexBatch(keys,query) {
+    const res=await this.rawRequest('/users/0/items'+query+'&limit=100&itemKey='+keys.join(','));
+    if(res.status!==200) throw new Error('无法读取 Zotero 索引（HTTP '+res.status+'）');
+    return res.json || JSON.parse(res.text);
+  }
+
+  async noteParents(keys, previous={}) {
+    const parents={};
+    for(let i=0;i<keys.length;i+=100) {
+      const batch=keys.slice(i,i+100);
       try {
-        const res = await this.rawRequest('/users/0/items/top?limit=100&itemKey=' + batch.join(','));
-        if (res.status !== 200) break;
-        for (const {key, data, meta} of res.json || JSON.parse(res.text)) {
-          if (!batch.includes(key)) continue;
-          const authors = (data.creators || []).map(a => a.name || [a.lastName, a.firstName].filter(Boolean).join(' '));
-          parents.set(key, {
-            title: data.title || data.shortTitle || '',
-            author: (meta?.creatorSummary || authors[0] || '').replace(/[\u2066-\u2069]/g, ''),
-            names: authors.join(' '),
-            year: (meta?.parsedDate || data.date || '').match(/\d{4}/)?.[0] || '',
-          });
+        const versions=await this.indexBatch(batch,'/top?format=versions');
+        const changed=[];
+        for(const key of batch) {
+          if(!Object.hasOwn(versions,key)) continue;
+          if(previous[key] && previous[key].version===versions[key]) parents[key]=previous[key];
+          else changed.push(key);
         }
-      } catch (error) {
-        console.warn('无法读取部分所属文献', error);
-        break;
+        if(!changed.length) continue;
+        const items=await this.indexBatch(changed,'/top?format=json');
+        for(const {key,version,data,meta} of items) {
+          if(!changed.includes(key)) continue;
+          const authors=(data.creators||[]).map(a=>a.name || [a.lastName,a.firstName].filter(Boolean).join(' '));
+          parents[key]={
+            version,title:data.title || data.shortTitle || '',
+            author:(meta?.creatorSummary || authors[0] || '').replace(/[\u2066-\u2069]/g,''),
+            names:authors.join(' ').slice(0,512),
+            year:(meta?.parsedDate || data.date || '').match(/\d{4}/)?.[0] || '',
+          };
+        }
+      } catch(error) {
+        for(const key of batch) if(previous[key]) parents[key]=previous[key];
+        console.warn('无法更新部分所属文献',error);
       }
     }
-    return parents;
+    // Preserve order even when Zotero returns the changed subset in a different order.
+    return Object.fromEntries(keys.filter(key=>parents[key]).map(key=>[key,parents[key]]));
+  }
+
+  async buildIndex(previous) {
+    const manifest=await this.noteManifest();
+    const old=new Map((previous?.notes||[]).map((note,i)=>[note.key,{note,i}]));
+    const changed=[];
+    // A local edit can move an unsynced note to the front without changing its version.
+    let earliest=Infinity;
+    for(let i=manifest.length-1;i>=0;i--) {
+      const entry=manifest[i], hit=old.get(entry.key);
+      if(!hit || hit.note.version!==entry.version || hit.note.parentItem!==entry.parentItem ||
+          hit.i>earliest || hit.note.dirty) changed.push(entry.key);
+      if(hit) earliest=Math.min(earliest,hit.i);
+    }
+    const fresh=new Map();
+    for(let i=0;i<changed.length;i+=100) {
+      const batch=changed.slice(i,i+100);
+      const items=await this.indexBatch(batch,'?itemType=note');
+      for(const item of items) if(batch.includes(item.key)) fresh.set(item.key,noteSummary(item));
+      if(batch.some(key=>!fresh.has(key))) throw new Error('笔记列表发生变化，请重新拉取。');
+    }
+    const notes=manifest.map(({key})=>fresh.get(key)||old.get(key).note);
+    const keys=[...new Set(notes.map(n=>n.parentItem).filter(Boolean))];
+    const parents=await this.noteParents(keys,previous?.parents);
+    return {schema:1,notes,parents};
   }
 
   async getItem(key, libPrefix = 'users/0') {
@@ -1168,17 +1211,24 @@ function askChoice(app, title, messageLines, choices) {
   });
 }
 
-function noteRow(item, parents, local) {
-  const {note, parentItem, dateModified} = item.data;
-  const parent = parents.get(parentItem);
-  const title = extractPlainTitle(note);
-  const doc = new DOMParser().parseFromString(note || '', 'text/html');
-  const plain = doc.body.textContent.trim().replace(/\s+/g, ' ');
-  const preview = (plain.startsWith(title) ? plain.slice(title.length) : plain).trim().slice(0, 65);
-  const source = parent?.title || (parentItem ? '所属条目 ' + parentItem : '独立笔记');
-  const detail = [parent?.author, parent?.year, dateModified?.slice(0, 10), item.key].filter(Boolean).join(' · ');
-  const search = [title, source, detail, parent?.names, parentItem, preview, local?.basename].filter(Boolean).join(' ');
-  return {item, title, source, detail, preview, search, local, parentTitle: parent?.title};
+function noteSummary(item) {
+  const {note,parentItem,dateModified}=item.data;
+  // Strip embedded image payloads before constructing the temporary preview DOM.
+  const html=(note||'').replace(/data:image\/[^"'\s>]+/gi,'');
+  const doc=new DOMParser().parseFromString(html,'text/html');
+  const title=titleFromDocument(doc);
+  const plain=doc.body.textContent.trim().replace(/\s+/g,' ');
+  const preview=(plain.startsWith(title)?plain.slice(title.length):plain).trim().slice(0,65);
+  return {key:item.key,version:item.version,parentItem:parentItem||'',dateModified,title,preview};
+}
+
+function noteRow(note, parents, local) {
+  const {key,title,preview,parentItem,dateModified}=note;
+  const parent=parents[parentItem];
+  const source=parent?.title || (parentItem?'所属条目 '+parentItem:'独立笔记');
+  const detail=[parent?.author,parent?.year,dateModified?.slice(0,10),key].filter(Boolean).join(' · ');
+  const search=[title,source,detail,parent?.names,parentItem,preview,local?.basename].filter(Boolean).join(' ');
+  return {key,title,source,detail,preview,search,local,parentTitle:parent?.title};
 }
 
 class ZoteroNotePickerModal extends FuzzySuggestModal {
@@ -1187,6 +1237,16 @@ class ZoteroNotePickerModal extends FuzzySuggestModal {
     this.notes = notes;
     this.onChooseCallback = onChoose;
     this.setPlaceholder('搜文献名、作者、年份、笔记标题或正文开头…');
+  }
+
+  onClose() {
+    super.onClose();
+    this.release?.();
+  }
+
+  replaceRows(rows) {
+    this.notes=rows;
+    this.inputEl.dispatchEvent(new Event('input',{bubbles:true}));
   }
 
   getItems() {
@@ -1421,6 +1481,11 @@ class ZoteroJumpPastePlugin extends Plugin {
       callback: () => this.pullNotePicker(),
     });
     this.addCommand({
+      id: 'rebuild-zotero-index',
+      name: '重建 Zotero 笔记索引',
+      callback: () => this.pullNotePicker(true),
+    });
+    this.addCommand({
       id: 'refresh-current-zotero-note',
       name: '从 Zotero 拉取最新内容覆盖当前笔记',
       callback: () => this.refreshCurrentFromZotero(),
@@ -1629,32 +1694,89 @@ class ZoteroJumpPastePlugin extends Plugin {
 
   // ---------- Pull ----------
 
-  async pullNotePicker() {
+  onunload() {
+    this.indexTask=null;
+    this.picker?.close();
+  }
+
+  get indexKey() { return 'zotero-jump-paste:notes:v1:'+(this.settings.zoteroPort||23119); }
+
+  readIndex() {
     try {
-      const notes = await this.client.listNotes();
-      if (!notes.length) {
-        new Notice('Zotero 文库中还没有笔记。');
-        return;
-      }
-      const picker = await this.makeNotePicker(notes);
+      const index=this.app.loadLocalStorage(this.indexKey);
+      if(index?.schema===1 && index.parents && Array.isArray(index.notes) &&
+        index.notes.every(n=>n && /^[A-Z0-9]{8}$/i.test(n.key) && typeof n.title==='string')) return index;
+    } catch { /* A missing or damaged index is rebuilt on demand. */ }
+    return null;
+  }
+
+  saveIndex(index) {
+    try { this.app.saveLocalStorage(this.indexKey,index); }
+    catch { new Notice('索引无法保存，本次仍可正常拉取。'); }
+  }
+
+  invalidateNote(key) {
+    const index=this.readIndex();
+    const note=index?.notes.find(n=>n.key===key);
+    if(note) { note.dirty=true; this.saveIndex(index); }
+    this.indexRevision=(this.indexRevision||0)+1;
+  }
+
+  indexRows(index) {
+    const linked=new Map();
+    for(const file of this.app.vault.getMarkdownFiles()) {
+      const fm=this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if(fm?.zotero_note && (fm.zotero_lib||'users/0')==='users/0' && !linked.has(String(fm.zotero_note)))
+        linked.set(String(fm.zotero_note),file);
+    }
+    return index.notes.map(n=>noteRow(n,index.parents,linked.get(n.key)));
+  }
+
+  async pullNotePicker(force=false) {
+    if(this.picker?.inputEl?.isConnected) { this.picker.inputEl.focus(); return; }
+    const cached=force?null:this.readIndex();
+    if(this.indexTask && !cached?.notes.length && !force) return;
+    const revision=this.indexRevision||0;
+    const open=index=>{
+      const picker=new ZoteroNotePickerModal(this.app,this.indexRows(index),row=>
+        this.pullNoteItemToVault({key:row.key,summary:true,data:{title:row.title}},row.parentTitle));
+      picker.release=()=>{if(this.picker===picker) this.picker=null;};
+      this.picker=picker;
       picker.open();
-    } catch (e) {
-      console.error(e);
-      new Notice(String(e.message || e));
+      return picker;
+    };
+    const picker=cached?.notes.length?open(cached):null;
+    const progress=picker?null:new Notice('正在建立 Zotero 笔记索引…',0);
+    const task=(!force && this.indexTask) || this.client.buildIndex(cached);
+    this.indexTask=task;
+    try {
+      const index=await task;
+      if(this.indexTask!==task || revision!==(this.indexRevision||0)) return;
+      if(JSON.stringify(index)===JSON.stringify(cached) && picker) return;
+      this.saveIndex(index);
+      if(!index.notes.length) {
+        if(this.picker?.inputEl.isConnected) this.picker.close();
+        new Notice('Zotero 文库中还没有笔记。');
+      } else if(!picker) open(index);
+      else if(this.picker?.inputEl.isConnected) this.picker.replaceRows(this.indexRows(index));
+    } catch(e) {
+      if(this.indexTask!==task) return;
+      const reason=/ERR_CONNECTION_REFUSED|ECONNREFUSED/.test(e.message)?'无法连接 Zotero，请先启动 Zotero 并启用本地 API。':e.message;
+      new Notice((picker?'当前为缓存列表，更新失败。':'')+reason);
+    } finally {
+      progress?.hide();
+      if(this.indexTask===task) this.indexTask=null;
     }
   }
 
-  async makeNotePicker(notes) {
-    const parents = await this.client.noteParents(notes);
-    const linked = new Map();
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      const key = this.app.metadataCache.getFileCache(file)?.frontmatter?.zotero_note;
-      if (key && !linked.has(String(key))) linked.set(String(key), file);
-    }
-    const rows = notes.map(n => noteRow(n, parents, linked.get(n.key)));
-    return new ZoteroNotePickerModal(this.app, rows, row => {
-      this.pullNoteItemToVault(row.item, row.parentTitle);
-    });
+  async freshNote(item) {
+    if(!item.summary) return item;
+    const current=await this.client.getItem(item.key);
+    if(!current || current.data?.itemType!=='note' || current.data.deleted)
+      throw new Error('原笔记已删除或不可用，请重新打开笔记列表。');
+    const cached=this.readIndex()?.notes.find(n=>n.key===item.key);
+    if(cached && cached.dateModified!==current.data.dateModified) this.invalidateNote(item.key);
+    return current;
   }
 
   chooseDestination(name,current=null) {
@@ -1741,17 +1863,18 @@ class ZoteroJumpPastePlugin extends Plugin {
         }
         if (choice === 'move') return this.moveLinked(existingLinked);
         if (choice === 'overwrite') {
-          await this.writePulledNoteToFile(item, existingLinked, false);
+          await this.writePulledNoteToFile(await this.freshNote(item), existingLinked, false);
           return;
         }
       }
 
-      const title = extractPlainTitle(item.data.note);
+      const title = item.summary ? item.data.title : extractPlainTitle(item.data.note);
       const suggested=sanitizeFileName(parentTitle && parentTitle!==title
         ? parentTitle.slice(0,65)+' - '+title : title);
       const dest=await this.chooseDestination(suggested);
       if (!dest) return;
       const {folder,base}=dest;
+      item=await this.freshNote(item);
       await this.ensureFolder(folder);
       const target=this.availablePath(folder,base);
       const file=await this.app.vault.create(target,'');
@@ -1759,7 +1882,7 @@ class ZoteroJumpPastePlugin extends Plugin {
       await this.rememberFolder(folder);
     } catch (e) {
       console.error(e);
-      new Notice(`拉取失败：${e.message || e}`);
+      new Notice(/ERR_CONNECTION_REFUSED|ECONNREFUSED/.test(e.message)?'无法连接 Zotero，请先启动 Zotero 并启用本地 API。':`拉取失败：${e.message || e}`);
     }
   }
 
@@ -1860,7 +1983,7 @@ class ZoteroJumpPastePlugin extends Plugin {
       await this.writePulledNoteToFile(item, file, false);
     } catch (e) {
       console.error(e);
-      new Notice(`拉取失败：${e.message || e}`);
+      new Notice(/ERR_CONNECTION_REFUSED|ECONNREFUSED/.test(e.message)?'无法连接 Zotero，请先启动 Zotero 并启用本地 API。':`拉取失败：${e.message || e}`);
     }
   }
 
@@ -2110,6 +2233,7 @@ class ZoteroJumpPastePlugin extends Plugin {
       if (res.status !== 204) {
         throw new Error(`推回失败（HTTP ${res.status}）：${res.text || ''}`);
       }
+      this.invalidateNote(key);
       const newVersion = Number(this.client.lowerHeaders(res.headers)['last-modified-version'] || expectedVersion);
       await this.app.fileManager.processFrontMatter(file, (m) => {
         m.zotero_note = key;
@@ -2230,7 +2354,7 @@ class ZoteroJumpPasteSettingTab extends PluginSettingTab {
 
 module.exports = ZoteroJumpPastePlugin;
 module.exports._test = {
-  folderChoices, folderTree,
+  folderChoices, folderTree, ZoteroLocalClient, noteSummary,
   pdfSelection,
   preparePushSource,
   textClips,
