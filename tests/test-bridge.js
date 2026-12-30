@@ -207,6 +207,34 @@ async function testDestinations() {
   Modal.prototype.open=function(){this.choices.find(c=>c.value==='overwrite').onSelect();};
   await plugin.pullNoteItemToVault(item,'教材');
   assert.strictEqual(output,moved.path);
+  const tree=['/','科研','科研/教材','科研/教材/章节','其他'];
+  assert.deepStrictEqual(api.folderTree(tree,new Set(['/'])).map(r=>r.folder),['/','科研','其他']);
+  assert.deepStrictEqual(api.folderTree(tree,new Set(['/','科研'])).map(r=>r.depth),[0,1,2,1]);
+  assert.strictEqual(api.folderTree(tree,new Set()).length,1);
+  files.set(moved.path,moved);
+  moved.basename='新名字';
+  let renames=0;
+  plugin.app.fileManager={renameFile:async(file,path)=>{
+    assert.strictEqual(file,moved);
+    assert(!files.has(path));
+    files.delete(file.path);file.path=path;files.set(path,file);renames++;
+  }};
+  Modal.prototype.open=function(){this.choices.find(c=>c.value==='move').onSelect();};
+  plugin.writePulledNoteToFile=()=>{throw Error('Move must never import remote content');};
+  plugin.chooseDestination=async (name,current)=>{
+    assert.strictEqual(name,'新名字');assert.strictEqual(current,'其他');
+    return {folder:'科研/教材',base:'自定义'};
+  };
+  await plugin.pullNoteItemToVault(item,'教材');
+  assert.strictEqual(moved.path,'科研/教材/自定义 (3).md');
+  plugin.chooseDestination=async()=>null;
+  await plugin.moveLinked(moved);
+  assert.strictEqual(renames,1);
+  plugin.chooseDestination=async()=>({folder:'/',base:'独立笔记'});
+  await plugin.moveLinked(moved);
+  assert.strictEqual(moved.path,'独立笔记.md');
+  assert.strictEqual(renames,2);
+  assert.strictEqual(plugin.settings.recentFolders[0],'/');
   console.log('DESTINATION TESTS PASSED');
 }
 testDestinations().catch(e=>{console.error(e);process.exitCode=1;});

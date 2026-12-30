@@ -9,7 +9,7 @@ const {
   MarkdownView,
   MarkdownRenderer,
   Component,
-  Notice, Menu,
+  Notice, Menu, setIcon,
   PluginSettingTab,
   Setting,
   FuzzySuggestModal,
@@ -1230,74 +1230,181 @@ function folderChoices(paths,recent,home,input) {
   return rows;
 }
 
-class PullDestination extends Modal {
-  constructor(app,home,recent,name,done){
-    super(app);
-    Object.assign(this,{home,recent,name,done});
+function parentFolder(path) {
+  return path.includes('/') && path!=='/' ? path.slice(0,path.lastIndexOf('/')) || '/' : '/';
+}
+
+function folderTree(paths, expanded) {
+  const children=new Map();
+  for (const path of paths) {
+    if (path==='/') continue;
+    const parent=parentFolder(path);
+    if (!children.has(parent)) children.set(parent,[]);
+    children.get(parent).push(path);
   }
-  onOpen(){
-    const el=this.contentEl;
-    this.setTitle('拉取到 Obsidian');
-    const field=(label,value,placeholder)=>{
-      const input=el.createEl('label',{text:label}).createEl('input',{type:'text',placeholder});
-      input.style.cssText='display:block;width:100%;margin:5px 0 12px';
-      input.value=value;
-      return input;
+  const rows=[];
+  function visit(folder,depth) {
+    const branch=children.get(folder);
+    rows.push({folder,depth,branch:!!branch});
+    if (branch && expanded.has(folder)) for (const child of branch) visit(child,depth+1);
+  }
+  visit('/',0);
+  return rows;
+}
+
+class PullDestination extends Modal {
+  constructor(app,home,recent,name,done,current=null) {
+    super(app);
+    Object.assign(this,{home,recent,name,done,current});
+  }
+  onOpen() {
+    const el=this.contentEl, moving=this.current!==null;
+    el.addClass('zjp-picker');
+    this.setTitle(moving?'移动到其他目录':'拉取到 Obsidian');
+    el.createEl('style',{text:[
+      '.zjp-picker input[type=text]{width:100%;display:block;margin:5px 0 10px}',
+      '.zjp-picker .zjp-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0}',
+      '.zjp-picker .zjp-list{height:clamp(120px,31vh,340px);overflow:auto;border:1px solid var(--background-modifier-border);border-radius:8px;padding:4px}',
+      '.zjp-picker .zjp-row{display:flex;gap:7px;align-items:center;cursor:pointer;padding:6px;border-radius:5px;font-size:var(--font-ui-small)}',
+      '.zjp-picker .zjp-row:hover{background:var(--background-modifier-hover)}',
+      '.zjp-picker .zjp-row.is-selected{background:var(--background-modifier-active-hover);color:var(--text-accent);font-weight:600}',
+      '.zjp-picker .zjp-row svg{width:16px;height:16px;display:block}',
+      '.zjp-picker .zjp-row .zjp-arrow{width:18px;flex:none}',
+      '.zjp-picker .zjp-path{overflow-wrap:anywhere;margin:10px 0;font-size:var(--font-ui-small)}',
+      '.zjp-picker .zjp-actions{justify-content:flex-end}'
+    ].join('\n')});
+    const paths=['/',...this.app.vault.getAllLoadedFiles().filter(f=>f.children && f.path!=='/')
+      .map(f=>f.path).sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}))];
+    const existing=new Set(paths), expanded=new Set(['/']);
+    const label=p=>p==='/'?'仓库根目录':p;
+    const button=(parent,text,click)=>{
+      const b=parent.createEl('button',{text,type:'button'});
+      b.onclick=click;
+      return b;
     };
-    const search=field('保存位置','',this.home+' · 搜索或输入多级路径');
-    const name=field('文件名',this.name,'无需填写 .md');
-    const list=el.createDiv();
-    list.style.cssText='max-height:30vh;overflow:auto';
+    const search=el.createEl('input',{type:'text',placeholder:'搜索文件夹，或输入仓库内路径'});
+    search.setAttribute('aria-label','搜索文件夹');
+    const quick=el.createDiv({cls:'zjp-bar'});
+    const list=el.createDiv({cls:'zjp-list'});
+    const destination=el.createDiv({cls:'zjp-path'});
+    destination.setAttribute('aria-live','polite');
+    const child=el.createEl('label',{text:'新建子文件夹'});
+    const childInput=child.createEl('input',{type:'text',placeholder:'输入名称，也可以输入多级目录，如 教材/第一章'});
+    child.hidden=true;
+    const field=el.createEl('label',{text:'文件名'});
+    const name=field.createEl('input',{type:'text'});
+    name.value=this.name;
     const hint=el.createDiv({cls:'setting-item-description'});
-    hint.style.margin='10px 0';
-    const ok=el.createEl('button',{text:'确认拉取',cls:'mod-cta'});
-    const paths=['/',...this.app.vault.getAllLoadedFiles().filter(f=>f.children && f.path!=='/').map(f=>f.path).sort()];
-    let rows=[],index=0;
-    const render=()=>{
-      list.empty();
-      const start=Math.max(0,index-4);
-      for(let i=start;i<Math.min(start+8,rows.length);i++){
-        const {folder,create}=rows[i];
-        const tag=[folder===this.home?'默认':this.recent.includes(folder)?'最近':'',create?'新建':''].filter(Boolean).join(' · ');
-        const row=list.createDiv({cls:'suggestion-item',text:(folder==='/'?'仓库根目录':folder)+(tag?'　'+tag:'')});
-        row.style.overflowWrap='anywhere';
-        if(i===index) row.addClass('is-selected');
-        row.onclick=()=>{index=i;render();search.focus();};
-      }
-      list.querySelector('.is-selected')?.scrollIntoView({block:'nearest'});
-      ok.disabled=!rows.length;
-      hint.setText(rows.length?'↑ ↓ 选择 · Tab 修改文件名 · Enter 拉取到 '+rows[index].folder:'请输入有效的仓库相对路径');
-    };
-    list.onwheel=e=>{
-      if(rows.length<=8 || !e.deltaY) return;
-      e.preventDefault();
-      index=Math.max(0,Math.min(rows.length-1,index+Math.sign(e.deltaY)));
-      render();
-    };
-    search.oninput=()=>{rows=folderChoices(paths,this.recent,this.home,search.value);index=0;render();};
-    const submit=()=>{
+    const actions=el.createDiv({cls:'zjp-bar zjp-actions'});
+    const add=button(actions,'＋ 新建文件夹',()=>{
+      child.hidden=!child.hidden;
+      childInput.value='';
+      add.setText(child.hidden?'＋ 新建文件夹':'取消新建');
+      update();
+      (child.hidden?search:childInput).focus();
+    });
+    add.style.marginRight='auto';
+    button(actions,'取消',()=>this.close());
+    const ok=button(actions,moving?'确认移动':'确认拉取',submit);
+    ok.addClass('mod-cta');
+    let rows=[],index=0,selected=this.current??this.home;
+    const self=this;
+    function value() {
+      const sub=childInput.value.trim().replace(/\\/g,'/');
       const base=name.value.trim().replace(/\.md$/i,'').trim();
-      if(!rows.length) return;
-      if(!validPart(base)){hint.setText('文件名无效，请修改后重试');name.focus();return;}
-      this.result={folder:rows[index].folder,base};
-      this.close();
-    };
-    ok.onclick=submit;
-    search.onkeydown=name.onkeydown=e=>{
-      if(e.isComposing || e.keyCode===229) return;
+      const folder=child.hidden?selected:(selected==='/'?'':selected+'/')+sub;
+      if (!selected) return {error:'请选择仓库中的文件夹'};
+      if (!child.hidden && !sub.split('/').every(validPart)) return {error:'请填写有效的子文件夹名称'};
+      if (folder!=='/' && !folder.split('/').every(validPart)) return {error:'路径无效，请选择其他目录'};
+      if (!validPart(base)) return {error:'请修改文件名'};
+      return {folder,base};
+    }
+    function update() {
+      const v=value();
+      ok.disabled=!!v.error;
+      destination.setText('保存到　'+(selected?label(v.folder||selected):'未选择')+
+        (v.folder && !existing.has(v.folder)?'（确认后新建）':''));
+      hint.setText(v.error || (moving?'只移动本地文件，保留正文和 Zotero 关联。':'↑ ↓ 选择　← → 折叠或展开　Tab 改名　Enter 拉取'));
+    }
+    function submit() {
+      const v=value();
+      if (v.error) return update();
+      self.result=v;
+      self.close();
+    }
+    function reveal(folder) {
+      search.value='';
+      selected=folder;
+      for(let p=parentFolder(folder);p!=='/';p=parentFolder(p)) expanded.add(p);
+      expanded.add('/');
+      render();
+      search.focus();
+    }
+    function render() {
+      const query=search.value.trim();
+      rows=query?folderChoices(paths,self.recent,self.home,query):folderTree(paths,expanded);
+      if (!query && !existing.has(self.home)) rows.unshift({folder:self.home,create:true});
+      index=Math.max(0,rows.findIndex(r=>r.folder===selected));
+      selected=rows[index]?.folder;
+      list.replaceChildren();
+      if (!rows.length) list.createDiv({text:'没有匹配的文件夹，请检查路径。'});
+      rows.forEach(({folder,depth,branch,create},i)=>{
+        const row=list.createDiv({cls:'zjp-row'});
+        row.style.paddingLeft=(6+16*(depth||0))+'px';
+        row.title=label(folder);
+        const arrow=row.createSpan({cls:'zjp-arrow'});
+        if (branch) setIcon(arrow,expanded.has(folder)?'chevron-down':'chevron-right');
+        setIcon(row.createSpan(),folder==='/'?'vault':expanded.has(folder)?'folder-open':'folder');
+        row.createSpan({text:query||create?label(folder):folder==='/'?self.app.vault.getName():folder.split('/').pop()}).style.overflowWrap='anywhere';
+        const tag=create?'新建':folder===self.current?'当前位置':folder===self.home?'默认':'';
+        if(tag) row.createSpan({text:tag,cls:'setting-item-description'}).style.marginLeft='auto';
+        row.onclick=()=>{
+          if (query && !create) return reveal(folder);
+          selected=folder;
+          if (branch) expanded.has(folder)?expanded.delete(folder):expanded.add(folder);
+          render();
+          search.focus();
+        };
+        if (i===index) row.addClass('is-selected');
+      });
+      list.querySelector('.is-selected')?.scrollIntoView({block:'nearest'});
+      update();
+    }
+    button(quick,'默认目录',()=>reveal(this.home)).title=this.home;
+    if (moving) button(quick,'当前位置',()=>reveal(this.current));
+    const recent=this.recent.filter(p=>existing.has(p));
+    if (recent.length) {
+      const select=quick.createEl('select',{cls:'dropdown'});
+      select.style.maxWidth='48%';
+      select.createEl('option',{text:'最近使用',value:''});
+      for(const p of recent) select.createEl('option',{text:label(p),value:p});
+      select.onchange=()=>{if(select.value) reveal(select.value);select.value='';};
+    }
+    search.oninput=()=>{if(!search.value.trim()) return reveal(this.current??this.home);selected=null;render();};
+    childInput.oninput=name.oninput=update;
+    search.onkeydown=childInput.onkeydown=name.onkeydown=e=>{
+      if (e.isComposing || e.keyCode===229) return;
+      const row=rows[index];
       if(e.key==='Enter') submit();
-      else if(e.target===search && ['ArrowUp','ArrowDown'].includes(e.key)){
-        index=Math.max(0,Math.min(rows.length-1,index+(e.key==='ArrowUp'?-1:1)));
+      else if(e.target!==search) return;
+      else if(e.key==='Tab' && !e.shiftKey) (child.hidden?name:childInput).focus();
+      else if(row && ['ArrowDown','ArrowUp'].includes(e.key)) {
+        selected=rows[Math.max(0,Math.min(rows.length-1,index+(e.key==='ArrowDown'?1:-1)))].folder;
+        render();
+      } else if(row && !search.value && e.key==='ArrowRight' && row.branch) {
+        if(expanded.has(selected)) selected=rows[index+1].folder;
+        else expanded.add(selected);
+        render();
+      } else if(row && !search.value && e.key==='ArrowLeft') {
+        if(!expanded.delete(selected)) selected=parentFolder(selected);
         render();
       } else return;
       e.preventDefault();e.stopPropagation();
     };
-    search.oninput();
-    search.focus();
+    reveal(selected);
   }
   onClose(){this.contentEl.empty();this.done(this.result);}
 }
-
 
 class ZoteroJumpPastePlugin extends Plugin {
   async onload() {
@@ -1360,6 +1467,8 @@ class ZoteroJumpPastePlugin extends Plugin {
               .setIcon('upload')
               .onClick(() => this.pushCurrentToZotero(file));
           });
+          menu.addItem(item=>item.setTitle('移动到其他目录').setIcon('folder-input')
+            .onClick(()=>this.moveLinked(file)));
           menu.addItem((item) => {
             item.setTitle('从 Zotero 重新拉取最新内容')
               .setIcon('download')
@@ -1548,9 +1657,40 @@ class ZoteroJumpPastePlugin extends Plugin {
     });
   }
 
-  chooseDestination(name) {
+  chooseDestination(name,current=null) {
     const home=this.settings.pullFolder || 'Zotero Notes';
-    return new Promise(resolve=>new PullDestination(this.app,home,this.settings.recentFolders || [],name,resolve).open());
+    return new Promise(resolve=>new PullDestination(this.app,home,this.settings.recentFolders || [],name,resolve,current).open());
+  }
+
+  availablePath(folder,base,source=null) {
+    const stem=(folder==='/'?'':folder+'/')+base;
+    for(let i=1;;i++) {
+      const path=stem+(i===1?'':' ('+i+')')+'.md';
+      const found=this.app.vault.getAbstractFileByPathInsensitive(path);
+      if(!found || found===source) return path;
+    }
+  }
+
+  async rememberFolder(folder) {
+    this.settings.recentFolders=[...new Set([folder,...(this.settings.recentFolders||[])])].slice(0,5);
+    await this.saveSettings();
+  }
+
+  async moveLinked(file) {
+    const original=file.path;
+    try {
+      const dest=await this.chooseDestination(file.basename,parentFolder(original));
+      if(!dest) return;
+      if(file.path!==original || this.app.vault.getAbstractFileByPath(original)!==file)
+        throw new Error('笔记位置已变化，请重新选择。');
+      const {folder,base}=dest;
+      await this.ensureFolder(folder);
+      const target=this.availablePath(folder,base,file);
+      if(target===original) return;
+      await this.app.fileManager.renameFile(file,target);
+      await this.rememberFolder(folder);
+      new Notice('已移动到：'+file.path);
+    } catch(e) { new Notice('移动失败：'+e.message); }
   }
 
   async ensureFolder(folderPath) {
@@ -1573,7 +1713,7 @@ class ZoteroJumpPastePlugin extends Plugin {
       for (const f of this.app.vault.getMarkdownFiles()) {
         const cached=this.app.metadataCache.getFileCache(f);
         const fm=cached ? cached.frontmatter || {} : await this.getFileMeta(f);
-        if (fm.zotero_note && String(fm.zotero_note) === noteKey) {
+        if (fm.zotero_note && String(fm.zotero_note) === noteKey && String(fm.zotero_lib || "users/0") === getLibraryPrefix(item)) {
           existingLinked = f;
           break;
         }
@@ -1585,10 +1725,11 @@ class ZoteroJumpPastePlugin extends Plugin {
           '该 Zotero 笔记已关联到 Vault 文件',
           [
             `关联文件：${existingLinked.path}`,
-            '拉取会用 Zotero 当前内容覆盖此文件正文。若本地有还没推回 Zotero 的修改，请先取消并推回。',
+            '移动会保留本地修改。只有选择「覆盖本地文件」才会用 Zotero 正文替换本地内容。',
           ],
           [
             { label: '打开本地笔记', value: 'open', primary: true },
+            { label: '移动到其他目录', value: 'move' },
             { label: '覆盖本地文件', value: 'overwrite' },
             { label: '取消', value: 'cancel' },
           ]
@@ -1598,6 +1739,7 @@ class ZoteroJumpPastePlugin extends Plugin {
           await this.app.workspace.getLeaf(false).openFile(existingLinked);
           return;
         }
+        if (choice === 'move') return this.moveLinked(existingLinked);
         if (choice === 'overwrite') {
           await this.writePulledNoteToFile(item, existingLinked, false);
           return;
@@ -1611,15 +1753,10 @@ class ZoteroJumpPastePlugin extends Plugin {
       if (!dest) return;
       const {folder,base}=dest;
       await this.ensureFolder(folder);
-      const prefix=folder==='/'?'':folder+'/';
-      let target=prefix+base+'.md', n=1;
-      while (this.app.vault.getAbstractFileByPathInsensitive(target)) {
-        target=prefix+base+' ('+(++n)+').md';
-      }
+      const target=this.availablePath(folder,base);
       const file=await this.app.vault.create(target,'');
       await this.writePulledNoteToFile(item,file,true);
-      this.settings.recentFolders=[...new Set([folder,...(this.settings.recentFolders||[])])].slice(0,5);
-      await this.saveSettings();
+      await this.rememberFolder(folder);
     } catch (e) {
       console.error(e);
       new Notice(`拉取失败：${e.message || e}`);
@@ -2093,7 +2230,7 @@ class ZoteroJumpPasteSettingTab extends PluginSettingTab {
 
 module.exports = ZoteroJumpPastePlugin;
 module.exports._test = {
-  folderChoices,
+  folderChoices, folderTree,
   pdfSelection,
   preparePushSource,
   textClips,
