@@ -81,5 +81,42 @@ assert.strictEqual(api.textClips(html+html,text,true),null);
 assert(api.textClips(html+html.replace('highlight','underline'),text+'\n'+text.replace('267','268'),true).includes('page=268'));
 assert.strictEqual(api.textClips('', '[image] ([pdf](' + url + '))', true),null);
 assert.strictEqual(api.textClips('<p>普通文本</p>', '普通文本', true),null);
+const plugin=new (require('../main.js'))();
+plugin.settings={keepCitation:true,storeAnnotationMeta:false};
+function paste(mode,raw,rich) {
+  let calls=0, output;
+  const handled=plugin.routePaste({editor:{replaceSelection:value=>output=value}},raw,rich,mode,true,()=>calls++);
+  assert.strictEqual(calls,handled?1:0);
+  return output;
+}
+assert.strictEqual(paste('default',text,html),expected);
+for(const rich of [html,'']) {
+  assert.strictEqual(paste('compact',text,rich).replace(/ +/g,' '),'[“波束”]('+url+') 111');
+  assert.strictEqual(paste('plain',text,rich),'“波束” 111');
+  assert.strictEqual(paste('plain',text+'\n'+text,rich+rich),'“波束” 111\n“波束” 111');
+  assert.strictEqual(paste('compact',text+'\n'+text,rich+rich).split(url).length,3);
+}
+assert.strictEqual(paste('plain','',zoteroRawHtml),'“示例摘录文字”');
+assert.strictEqual(paste('compact','',zoteroRawHtml),out1.split(' (')[0]);
+assert.strictEqual(paste('plain','',bnHtml),'示例段落文字');
+assert.strictEqual(paste('compact','',bnHtml),out2.split(' (')[0]);
+assert.strictEqual(paste('default',text,html),expected);
+for(const mode of ['compact','plain','default']) {
+  assert.strictEqual(paste(mode,'普通文字','<b>普通文字</b>'),undefined);
+  assert.strictEqual(paste(mode,'普通文字',''),undefined);
+}
+const key={ctrlKey:true,key:'V',shiftKey:true,altKey:false};
+assert.strictEqual(api.specialPasteMode(key,{}),'plain');
+assert.strictEqual(api.specialPasteMode({...key,shiftKey:false,altKey:true},{}),'compact');
+assert.strictEqual(api.specialPasteMode({...key,shiftKey:false},{}),null);
+assert.strictEqual(api.specialPasteMode(key,{getHotkeys:()=>[{}]}),null);
+assert.strictEqual(api.specialPasteMode(key,{bakedHotkeys:[{key:'V',modifiers:'Ctrl,Shift'}]}),null);
+const area=api.areaClips('[image] ([pdf]('+url+')) ([书名](zotero://select/library/items/TESTREF2)) 注释')[0];
+const outputs=['default','compact','plain'].map(mode=>api.areaOutput(area,Buffer.from('png'),mode,true));
+assert(outputs[0].markdown.includes('书名') && outputs[0].markdown.includes(url));
+assert(outputs[1].markdown.endsWith(' 注释') && !outputs[1].markdown.includes('书名'));
+assert(api.areaTarget(outputs[1].dest.split('/').pop()));
+assert(!api.areaTarget(outputs[2].dest.split('/').pop()));
+assert(!/注释|书名|zotero:|TESTANN/.test(outputs[2].markdown));
 console.log('ALL TESTS PASSED');
 

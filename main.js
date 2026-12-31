@@ -236,7 +236,12 @@ function textClips(html, text, keepCitation) {
     }
   }
   // Markdown-only Quick Copy: avoid assigning one page to several excerpts.
-  if (links.length !== 1) return null;
+  if (links.length !== 1) {
+    const rows=text.split(/\r?\n/).filter(row=>row.trim());
+    if (rows.length!==links.length || rows.some(row=>[...row.matchAll(pdf)].length!==1)) return null;
+    const parts=rows.map(row=>textClips('',row,keepCitation));
+    return parts.every(Boolean) ? parts.join('\n\n') : null;
+  }
   const [token, url] = links[0];
   const before = text.slice(0, links[0].index).trim();
   const citation = before.match(/\(\[([^\n]*?)\]\(zotero:\/\/select\/(?:library|groups\/\d+)\/items\/[A-Z0-9]{8}\)\)$/);
@@ -244,6 +249,56 @@ function textClips(html, text, keepCitation) {
   if (!quote || (!citation && !/^[“"「『]/.test(quote))) return null;
   return [makeMarkdownLink(normalizeInline(quote), url), keepCitation && citation && '(' + citation[1] + ')',
     text.slice(links[0].index + token.length).trim()].filter(Boolean).join(' ');
+}
+
+const PASTE_COMMANDS = { compact:'paste-linked-only', plain:'paste-without-links' };
+
+function specialPasteMode(event, hotkeys, pluginId) {
+  if (event.defaultPrevented || event.isComposing || !event.ctrlKey || event.metaKey ||
+      event.altKey === event.shiftKey || event.key?.toLowerCase() !== 'v' ||
+      event.getModifierState?.('AltGraph')) return null;
+  const mode = event.altKey ? 'compact' : 'plain';
+  // A registered default would consume even ordinary paste in search fields.
+  if (hotkeys?.getHotkeys?.(pluginId+':'+PASTE_COMMANDS[mode])?.length) return null;
+  hotkeys?.bake?.();
+  const modifiers = event.altKey ? 'Alt' : 'Shift';
+  if (hotkeys?.bakedHotkeys?.some(k=>k.key?.toUpperCase()==='V' &&
+      k.modifiers.split(',').length===2 && k.modifiers.includes('Ctrl') && k.modifiers.includes(modifiers))) return null;
+  return mode;
+}
+
+function cleanExcerpt(html, text, plain) {
+  const quick = /\(\[pdf\]\(zotero:\/\/open(?:-pdf)?\/(?:library|groups\/\d+)\/items\/[A-Z0-9]{8}\?page=\d+(?:&annotation=[A-Z0-9]{8})?\)\)/g;
+  const links = [...text.matchAll(quick)];
+  if (html && (links.length || isZoteroClipboardHTML(html))) {
+    const doc = new DOMParser().parseFromString(html,'text/html');
+    const marks = doc.querySelectorAll('[data-annotation],a[href^="zotero://open"],span.highlight,span.underline');
+    if (marks.length && (links.length || doc.querySelector('[data-annotation*="attachmentURI"],a[href^="zotero://open"]'))) {
+      doc.querySelectorAll('.citation,[data-citation],a[href^="zotero://select"],script,style').forEach(el=>el.remove());
+      for (const mark of marks) {
+        const next=mark.nextSibling;
+        if (next?.nodeType===3) next.nodeValue=next.nodeValue.replace(/^\s*[（(][^()（）\n]*(?:\bpp?\.\s*[\d-]+|第\s*\d+\s*页)[^()（）\n]*[）)]/i,'');
+      }
+      if (!plain) return doc.body.innerHTML;
+      doc.querySelectorAll('br,p,div,li,blockquote').forEach(el=>el.after('\n'));
+      const value=doc.body.textContent.replace(/[ \t\u00a0]+/g,' ').replace(/ *\n */g,'\n').trim();
+      if (value && !value.includes('zotero://')) return value;
+    }
+  }
+  if (!plain) return links.length ? html : '';
+  if (!links.length || text.includes('[image]')) return null;
+  const value=text.replace(quick,'').replace(/\(\[[^\n]*?\]\(zotero:\/\/select\/(?:library|groups\/\d+)\/items\/[A-Z0-9]{8}\)\)/g,'')
+    .replace(/[ \t]+/g,' ').replace(/ *\r?\n */g,'\n').trim();
+  return value && !value.includes('zotero://') ? value : null;
+}
+
+function areaOutput(clip,bytes,mode,keepCitation) {
+  const name=mode==='plain' ? 'image-'+require('crypto').createHash('sha256').update(bytes).digest('hex').slice(0,20)+'.png' : clip.name;
+  const dest='Zotero Notes/attachments/'+name;
+  const label=keepCitation && clip.citation ? '('+clip.citation+')' : '↗ 返回框选';
+  const link=mode==='default' ? '\n'+makeMarkdownLink(label,clip.url) : '';
+  const comment=mode!=='plain' && clip.comment ? ' '+clip.comment : '';
+  return {dest,markdown:imageMarkdown(dest,null)+link+comment};
 }
 
 function areaClips(text) {
@@ -1540,6 +1595,17 @@ class ZoteroJumpPastePlugin extends Plugin {
       if(this.app.workspace.getLeavesOfType('markdown').some(l=>l.view.file===file)) this.syncNoteActions(file);
     }));
 
+    this.registerDomEvent(window,'keydown',event=>{
+      const mode=specialPasteMode(event,this.app.hotkeyManager,this.manifest.id);
+      if (mode) this.pasteShortcut(mode,event);
+    },{capture:true});
+    for (const [mode,id] of Object.entries(PASTE_COMMANDS)) {
+      this.addCommand({
+        id,
+        name:mode==='compact'?'粘贴 Zotero 摘录（仅跳转，无条目后缀）':'粘贴 Zotero 纯文本或纯图片（无跳转）',
+        editorCallback:()=>this.pasteShortcut(mode),
+      });
+    }
     this.registerDomEvent(document, 'paste', (event) => this.handlePaste(event), { capture: true });
     this.registerDomEvent(document, 'click', event => this.areaMenu(event), {capture: true});
     this.addRibbonIcon('book-open', '从 Zotero 拉取笔记（手动）', () => this.pullNotePicker());
@@ -1756,20 +1822,20 @@ class ZoteroJumpPastePlugin extends Plugin {
     return fm || {};
   }
 
-  convertClipboard(html, text = '') {
+  convertClipboard(html, text = '', keepCitation=this.settings.keepCitation) {
     if (!/data-annotation\s*=|href\s*=\s*["']?zotero:\/\/open/i.test(html)) {
-      const clips = textClips(html, text, this.settings.keepCitation);
+      const clips = textClips(html, text, keepCitation);
       if (clips) return clips;
     }
     if (isZoteroClipboardHTML(html)) {
-      const converter = new ZoteroHTMLConverter({ keepCitation: this.settings.keepCitation, storeAnnotationMeta: false });
+      const converter = new ZoteroHTMLConverter({ keepCitation, storeAnnotationMeta: false });
       const result = converter.convert(html);
       if (result.markdown.trim()) return result.markdown.trim();
     }
     return null;
   }
 
-  async pasteAreas(view, clips) {
+  async pasteAreas(view, clips, mode='default') {
     const {editor, file} = view;
     const original = editor.getValue();
     const start = editor.getCursor('from'), end = editor.getCursor('to');
@@ -1778,13 +1844,11 @@ class ZoteroJumpPastePlugin extends Plugin {
     for (const clip of clips) {
       const bytes = await readAreaImage(clip);
       await this.ensureFolder(folder);
-      const dest = folder + '/' + clip.name;
+      const {dest,markdown}=areaOutput(clip,bytes,mode,this.settings.keepCitation);
       const existing = this.app.vault.getAbstractFileByPath(dest);
       if (!existing) await this.app.vault.createBinary(dest, bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.length));
       else if (!bytes.equals(Buffer.from(await this.app.vault.readBinary(existing)))) throw new Error('框选图已变化，同名图片已保留，请先重命名旧图。');
-      const label = this.settings.keepCitation && clip.citation ? '(' + clip.citation + ')' : '↗ 返回框选';
-      const image = imageMarkdown(dest, null);
-      parts.push(image + '\n' + makeMarkdownLink(label,clip.url) + (clip.comment ? ' ' + clip.comment : ''));
+      parts.push(markdown);
     }
     if (view.file !== file || editor.getValue() !== original) throw new Error('编辑位置已变化，请再次粘贴。');
     const prefix = start.ch ? '\n' : '';
@@ -1808,7 +1872,7 @@ class ZoteroJumpPastePlugin extends Plugin {
   }
 
 
-  async selectionMarkdown(a) {
+  async selectionMarkdown(a,keepCitation=this.settings.keepCitation) {
     const id = a.attachmentItemID;
     if (this.lastSelectionSource?.id !== id) {
       this.lastSelectionSource = {id, row:await selectionSource(id)};
@@ -1823,15 +1887,15 @@ class ZoteroJumpPastePlugin extends Plugin {
       const ref = await this.saveAnnotationData(key, {key, scope, ann:{selection:{type:'highlight',data}}, images:{}});
       url += '#zs' + ref.slice(9);
     }
-    const citation = this.settings.keepCitation && title ? '（' + normalizeInline(title) + '，第 ' + label + ' 页）' : '';
+    const citation = keepCitation && title ? '（' + normalizeInline(title) + '，第 ' + label + ' 页）' : '';
     return makeMarkdownLink(normalizeInline(a.text),url) + citation;
   }
 
-  async pasteSelection(view, a, text) {
+  async pasteSelection(view, a, text, keepCitation) {
     const {editor,file} = view;
     const from = editor.getCursor('from'), to = editor.getCursor('to'), original = editor.getValue();
     let md = text;
-    try { md = await this.selectionMarkdown(a); }
+    try { md = await this.selectionMarkdown(a,keepCitation); }
     catch (e) { new Notice('无法生成 Zotero 跳转，保留原文。' + e.message); }
     if (view.file !== file || editor.getValue() !== original) {
       new Notice('笔记已变化，请在目标位置重新粘贴。');
@@ -1840,43 +1904,77 @@ class ZoteroJumpPastePlugin extends Plugin {
     editor.replaceRange(md, from, to);
   }
 
+  readPasteClipboard() {
+    const clipboard=require('electron').clipboard;
+    const raw=clipboard.readText();
+    return {raw,html:raw.trimStart().startsWith('[image]') ? '' : clipboard.readHTML()};
+  }
+
+  pasteShortcut(mode, event) {
+    const view=this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file || view.getMode()!=='source' || !view.editor) return false;
+    if (event && (!view.contentEl.contains(event.target) || !event.target.closest?.('.cm-content'))) return false;
+    try {
+      const {raw,html}=this.readPasteClipboard();
+      const handled=this.routePaste(view,raw,html,mode,true,()=>{
+        event?.preventDefault();
+        event?.stopImmediatePropagation();
+      });
+      if (!handled && !event) new Notice('剪贴板中未识别到 Zotero 摘录。');
+      return handled;
+    } catch (error) {
+      new Notice('无法粘贴 Zotero 摘录 · '+error.message);
+      return false;
+    }
+  }
+
   handlePaste(event) {
-    if (!event || !event.clipboardData) return;
-    if (event.defaultPrevented) return;
-
-    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!view || !view.editor) return;
-
-    const target = event.target;
-    if (target && view.contentEl && !view.contentEl.contains(target)) return;
-
-    const text = event.clipboardData.getData('text/plain').trim();
-    const clips = text.startsWith('[image]') ? areaClips(text) : [];
-    if (clips.length && view.file && view.getMode() === 'source' && target?.closest?.('.cm-editor')) {
+    if (!event?.clipboardData || event.defaultPrevented) return;
+    const view=this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.editor || !view.contentEl.contains(event.target)) return;
+    const raw=event.clipboardData.getData('text/plain');
+    const html=raw.trimStart().startsWith('[image]') ? '' : event.clipboardData.getData('text/html');
+    const source=view.file && view.getMode()==='source' && event.target?.closest?.('.cm-editor');
+    return this.routePaste(view,raw,html,'default',source,()=>{
       event.preventDefault();
       event.stopPropagation();
-      this.pasteAreas(view, clips).catch(err => new Notice('框选粘贴失败：' + err.message));
-      return;
-    }
-    const html = event.clipboardData.getData('text/html');
-    const md = this.convertClipboard(html, text);
-    if (md === null) {
-      if (!text || html || !view.file || view.getMode() !== 'source' || !target?.closest?.('.cm-editor')) return;
-      let selection;
-      try {
-        const clipboard = require('electron').clipboard;
-        const format = 'application/x-moz-custom-clipdata';
-        selection = pdfSelection(clipboard.readBuffer(format), text);
-      } catch { return; }
-      if (!selection) return;
-      event.preventDefault();
-      event.stopPropagation();
-      return this.pasteSelection(view, selection, event.clipboardData.getData('text/plain'));
-    }
+    });
+  }
 
-    event.preventDefault();
-    event.stopPropagation();
-    view.editor.replaceSelection(md);
+  routePaste(view,raw,html,mode,source,consume) {
+    const text=raw.trim();
+    const clips=text.startsWith('[image]') ? areaClips(text) : [];
+    if (clips.length && source) {
+      consume();
+      this.pasteAreas(view,clips,mode).catch(err=>new Notice('框选粘贴失败：'+err.message));
+      return true;
+    }
+    const citation=mode==='default' && this.settings.keepCitation!==false;
+    let md;
+    if (mode==='plain') md=cleanExcerpt(html,text,true);
+    else {
+      if (mode==='compact' && html) {
+        html=cleanExcerpt(html,text,false);
+        if (!html) return false;
+      }
+      md=this.convertClipboard(html,text,citation);
+    }
+    if (md) {
+      consume();
+      view.editor.replaceSelection(md);
+      return true;
+    }
+    if (!source || !text || html) return false;
+    let selection;
+    try {
+      const clipboard=require('electron').clipboard;
+      selection=pdfSelection(clipboard.readBuffer('application/x-moz-custom-clipdata'),text);
+    } catch { return false; }
+    if (!selection) return false;
+    consume();
+    if (mode==='plain') view.editor.replaceSelection(raw);
+    else this.pasteSelection(view,selection,raw,citation);
+    return true;
   }
 
   // ---------- Pull ----------
@@ -2528,8 +2626,8 @@ class ZoteroJumpPasteSettingTab extends PluginSettingTab {
 
     containerEl.createEl('h3', { text: '粘贴批注设置' });
     new Setting(containerEl)
-      .setName('粘贴时保留批注后面的引用文字')
-      .setDesc('例如粘贴后保留 “(金 和 法, 2019, pp. -)”，只把前面的引文做成跳转链接。')
+      .setName('常规粘贴时保留条目后缀')
+      .setDesc('Ctrl+V 使用此设置。Ctrl+Alt+V 仅保留跳转，Ctrl+Shift+V 粘贴纯文本或纯图片。在快捷键中搜索「粘贴 Zotero」可改绑，改绑后对应默认组合失效。')
       .addToggle((toggle) => {
         toggle
           .setValue(this.plugin.settings.keepCitation !== false)
@@ -2543,6 +2641,7 @@ class ZoteroJumpPasteSettingTab extends PluginSettingTab {
 
 module.exports = ZoteroJumpPastePlugin;
 module.exports._test = {
+  areaOutput, cleanExcerpt, specialPasteMode,
   compareLines, itemUrl,
   folderChoices, folderTree, ZoteroLocalClient, noteSummary,
   pdfSelection,

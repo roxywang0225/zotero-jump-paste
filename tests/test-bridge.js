@@ -177,7 +177,30 @@ assert.strictEqual(api.pdfSelection(selectionBuffer({...direct,id:'ABCDEFGH'}),d
 assert.strictEqual(api.pdfSelection(selectionBuffer({...direct,type:'image'}),direct.text), null);
 console.log('ALL BRIDGE TESTS PASSED');
 
+async function testSelectionModes() {
+  const plugin=new (require('../main.js'))();
+  plugin.settings={keepCitation:true,storeAnnotationMeta:false};
+  plugin.lastSelectionSource={id:1234,row:{key:'TESTPDF2',title:'示例教材'}};
+  const link='[直接摘录](zotero://open-pdf/library/items/TESTPDF2?page=283)';
+  assert.strictEqual(await plugin.selectionMarkdown(direct,false),link);
+  assert.strictEqual(await plugin.selectionMarkdown(direct,true),link+'（示例教材，第 271 页）');
+  const inserted=[];
+  const view={editor:{replaceSelection:value=>inserted.push(value)}};
+  const originalLoad=Module._load;
+  Module._load=function(name,...args) {
+    if (name==='electron') return {clipboard:{readBuffer:()=>clipData}};
+    return originalLoad.call(this,name,...args);
+  };
+  try {
+    plugin.pasteSelection=(_view,_selection,_raw,keep)=>inserted.push(keep);
+    for (const mode of ['plain','compact','default'])
+      assert(plugin.routePaste(view,direct.text,'',mode,true,()=>{}));
+    assert.deepStrictEqual(inserted,[direct.text,false,true]);
+  } finally { Module._load=originalLoad; }
+}
+
 async function testDestinations() {
+  await testSelectionModes();
   const pick=q=>api.folderChoices(['/','科研/教材','其他'],['其他','旧'], 'Zotero Notes',q);
   assert.deepStrictEqual(pick('').map(r=>r.folder),['Zotero Notes','其他','/','科研/教材']);
   assert.strictEqual(pick('科教')[0].folder,'科研/教材');
