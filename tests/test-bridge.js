@@ -22,6 +22,14 @@ Module._load = function (request, parent, isMain) {
 const api = require('../main.js')._test;
 Module._load = origLoad;
 
+assert.strictEqual(api.itemUrl('users/0','ABCDEFGH'),'zotero://select/library/items/ABCDEFGH');
+assert.strictEqual(api.itemUrl('groups/123','ABCDEFGH',true),'zotero://open-pdf/groups/123/items/ABCDEFGH');
+assert.throws(()=>api.itemUrl('groups/123','../a'));
+assert.deepStrictEqual(api.compareLines('a\r\nb','\na\nb\n').changes,[]);
+assert.deepStrictEqual(api.compareLines('a\nb\nc','a\nx\nc').changes,[['−',2,'b'],['+',2,'x']]);
+assert.deepStrictEqual(api.compareLines('a\nb','a\nx\nb').changes,[['+',2,'x']]);
+assert.ok(api.compareLines('a\n'.repeat(1100),'b\n'.repeat(1100)).coarse);
+
 const { ZoteroHTMLConverter, transformRenderedDomToNoteHtml, stripBridgeBlock, parsePageLink } = api;
 
 const itemData = {

@@ -1466,10 +1466,79 @@ class PullDestination extends Modal {
   onClose(){this.contentEl.empty();this.done(this.result);}
 }
 
+// Keep comparisons local and bounded even for large imported notes.
+function compareLines(remote, local) {
+  const lines = text => stripBridgeBlock(text).body.replace(/\r\n?/g, '\n')
+    .replace(/^\n+/, '').split('\n');
+  const a = lines(remote), b = lines(local);
+  let i = 0, j = 0, n = a.length, m = b.length;
+  while (i < n && i < m && a[i] === b[i]) i++;
+  j = i;
+  while (n > i && m > j && a[n-1] === b[m-1]) { n--; m--; }
+  const changes = [];
+  const width = m-j+1, size = (n-i+1)*width;
+  const pos = (x,y) => (n-x)*width + m-y;
+  const dp = size <= 1000000 ? new Uint32Array(size) : null;
+  if (dp) {
+    for (let x=n-1; x>=i; x--) for (let y=m-1; y>=j; y--) {
+      dp[pos(x,y)] = a[x] === b[y] ? 1+dp[pos(x+1,y+1)]
+        : Math.max(dp[pos(x+1,y)],dp[pos(x,y+1)]);
+    }
+  }
+  while (i<n || j<m) {
+    if (i<n && j<m && a[i]===b[j]) { i++; j++; continue; }
+    if (i<n && (j===m || !dp || dp[pos(i+1,j)]>=dp[pos(i,j+1)]))
+      changes.push(['−',i+1,a[i++]]);
+    else changes.push(['+',j+1,b[j++]]);
+  }
+  return {changes, coarse: !dp};
+}
+
+class NoteDifferences extends Modal {
+  constructor(app, name, result) { super(app); this.name=name; this.result=result; }
+  onOpen() {
+    const {changes,coarse}=this.result;
+    this.titleEl.setText('两端差异 · '+this.name);
+    const el=this.contentEl;
+    this.modalEl.style.width='min(840px, 90vw)';
+    el.createEl('p',{text:changes.length ? '− Zotero　 + Obsidian　 数字为各自的正文行号' : '两端 Markdown 正文一致。'});
+    el.createEl('small',{text:'只比较转换后的正文，不比较属性或图片二进制内容。'+(coarse?' 内容较长，按整段展示差异。':'')});
+    let index=0;
+    const rows=el.createDiv();
+    const more=el.createEl('button',{text:'继续显示'});
+    el.createEl('button',{text:'关闭'}).onclick=()=>this.close();
+    const render=()=>{
+      const stop=Math.min(index+150,changes.length);
+      while(index<stop) {
+        const [sign,line,value]=changes[index++];
+        const row=rows.createDiv({text:sign+' '+line+'  '+value});
+        Object.assign(row.style,{whiteSpace:'pre-wrap',overflowWrap:'anywhere',padding:'5px 8px',
+          background:sign==='+'?'rgba(var(--color-green-rgb), .14)':'rgba(var(--color-red-rgb), .14)'});
+      }
+      if(index===changes.length) more.remove();
+    };
+    more.onclick=render;
+    render();
+  }
+}
+
+function itemUrl(lib, key, pdf=false) {
+  if (!/^(users|groups)\/\d+$/.test(lib) || !/^[A-Z0-9]{8}$/.test(key)) throw new Error('Zotero 关联信息无效');
+  return 'zotero://'+(pdf?'open-pdf':'select')+'/'+(lib.startsWith('groups/')?lib:'library')+'/items/'+key;
+}
+
 class ZoteroJumpPastePlugin extends Plugin {
   async onload() {
     await this.loadSettings();
     this.client = new ZoteroLocalClient(this);
+    this.noteActions=new Map();
+    const refresh=()=>this.syncNoteActions();
+    this.app.workspace.onLayoutReady(()=>{if(this.noteActions) refresh();});
+    for(const event of ['layout-change','file-open','active-leaf-change'])
+      this.registerEvent(this.app.workspace.on(event,refresh));
+    this.registerEvent(this.app.metadataCache.on('changed',file=>{
+      if(this.app.workspace.getLeavesOfType('markdown').some(l=>l.view.file===file)) this.syncNoteActions(file);
+    }));
 
     this.registerDomEvent(document, 'paste', (event) => this.handlePaste(event), { capture: true });
     this.registerDomEvent(document, 'click', event => this.areaMenu(event), {capture: true});
@@ -1544,6 +1613,124 @@ class ZoteroJumpPastePlugin extends Plugin {
     );
 
     this.addSettingTab(new ZoteroJumpPasteSettingTab(this.app, this));
+  }
+
+  syncNoteActions(changed) {
+    const live=new Set();
+    for (const {view} of this.app.workspace.getLeavesOfType('markdown')) {
+      if (!(view instanceof MarkdownView)) continue;
+      live.add(view);
+      if (changed && view.file!==changed) continue;
+      const button=this.noteActions.get(view);
+      const linked=view.file && this.app.metadataCache.getFileCache(view.file)?.frontmatter?.zotero_note;
+      if (linked && !button?.isConnected) {
+        button?.remove();
+        const action=view.addAction('book-open','Zotero · 笔记操作',event=>{
+          const file=view.file;
+          const fm=file && this.app.metadataCache.getFileCache(file)?.frontmatter;
+          if (fm?.zotero_note) this.showNoteActions(file,fm,event);
+        });
+        action.setText('Z');
+        action.addClass('zjp-note-action');
+        Object.assign(action.style,{fontWeight:'800',fontFamily:'Georgia, serif',fontSize:'18px',color:'var(--text-error)'});
+        this.noteActions.set(view,action);
+      } else if (!linked && button) {
+        button.remove();
+        this.noteActions.delete(view);
+      }
+    }
+    for (const [view,button] of this.noteActions) if (!live.has(view)) {
+      button.remove();
+      this.noteActions.delete(view);
+    }
+  }
+
+  showNoteActions(file,fm,event) {
+    const lib=String(fm.zotero_lib||'users/0'), key=String(fm.zotero_note);
+    const parent=String(fm.zotero_parent||'');
+    try { itemUrl(lib,key); if(parent) itemUrl(lib,parent); }
+    catch(e) { new Notice(e.message); return; }
+    const menu=new Menu();
+    const label=text=>{
+      let labelItem;
+      menu.addItem(i=>{labelItem=i; i.setTitle(text).setDisabled(true);});
+      return labelItem;
+    };
+    const add=(title,icon,fn)=>menu.addItem(i=>i.setTitle(title).setIcon(icon).onClick(async()=>{
+      try {
+        const now=this.app.metadataCache.getFileCache(file)?.frontmatter;
+        if (String(now?.zotero_note)!==key || String(now?.zotero_lib||'users/0')!==lib ||
+            String(now?.zotero_parent||'')!==parent) throw new Error('笔记关联已变化，请重新打开菜单');
+        await fn();
+      } catch(e) { new Notice('Zotero 操作失败 · '+(e.message||e)); }
+    }));
+    if (parent) {
+      const cached=lib==='users/0' && this.readIndex()?.parents[parent];
+      const title=label(cached?.title || file.basename);
+      const info=label([cached?.author,cached?.year].filter(Boolean).join(' · ') || '正在读取文献信息…');
+      this.client.getItem(parent,lib).then(item=>{
+        if (!item) return info.setTitle('未找到所属条目');
+        const {data,meta}=item;
+        title.setTitle(data.title || file.basename);
+        const creator=data.creators?.[0];
+        info.setTitle([meta?.creatorSummary || creator?.name || creator?.lastName,
+          (meta?.parsedDate || data.date || '').match(/\d{4}/)?.[0]].filter(Boolean).join(' · ') || '暂无作者和年份');
+      }).catch(()=>{if(!cached?.author && !cached?.year) info.setTitle('文献信息暂不可用');});
+    } else label('独立笔记 · '+file.basename);
+    menu.addSeparator();
+    if (parent) add('打开原始 PDF','file-text',()=>this.openParentPdf(parent,lib));
+    add(parent?'打开 Zotero 条目':'打开 Zotero 笔记','external-link',
+      ()=>require('electron').shell.openExternal(itemUrl(lib,parent||key)));
+    menu.addSeparator();
+    add('推回当前笔记','upload',()=>this.pushCurrentToZotero(file));
+    add('拉取最新笔记','download',()=>this.refreshCurrentFromZotero(file));
+    add('查看两端差异','git-compare',()=>this.compareNote(file,key,lib));
+    add('恢复历史版本','history',()=>{
+      const recovery=this.app.internalPlugins?.getPluginById?.('file-recovery');
+      if (!recovery?.enabled || !recovery.instance?.openModal)
+        return new Notice('请在 Obsidian 核心插件中启用「文件恢复」，通过其设置查看快照。');
+      recovery.instance.openModal(file.path);
+    });
+    menu.addSeparator();
+    label('已关联 · '+key).setIcon('check');
+    menu.showAtMouseEvent(event);
+    return menu;
+  }
+
+  async openParentPdf(parent,lib) {
+    const pdfs=[];
+    for(let start=0;;start+=100) {
+      const response=await this.client.rawRequest('/'+lib+'/items/'+parent+'/children?itemType=attachment&limit=100&start='+start);
+      if(response.status!==200) throw new Error('无法读取附件 · HTTP '+response.status);
+      const rows=response.json;
+      pdfs.push(...rows.filter(({data})=>data.contentType==='application/pdf' || /\.pdf$/i.test(data.filename||'')));
+      if(rows.length<100) break;
+    }
+    if(!pdfs.length) return new Notice('该条目没有 PDF 附件。');
+    const key=pdfs.length===1 ? pdfs[0].key : await askChoice(this.app,'选择 PDF',[],
+      pdfs.map(({key,data})=>({label:data.filename||data.title||key,value:key})));
+    if(pdfs.some(pdf=>pdf.key===key)) await require('electron').shell.openExternal(itemUrl(lib,key,true));
+  }
+
+  async compareNote(file,key,lib) {
+    const item=await this.client.getItem(key,lib);
+    if(item?.data?.itemType!=='note') throw new Error('未找到关联的 Zotero 笔记');
+    const converter=new ZoteroHTMLConverter({storeAnnotationMeta:this.settings.storeAnnotationMeta!==false,onImage:(id,img)=>{
+      const folder='Zotero Notes/attachments/';
+      if(id) {
+        for(const ext of ['png','jpg','jpeg','gif','webp','svg']) {
+          const path=folder+id+'.'+ext;
+          if(this.app.vault.getAbstractFileByPath(path)) return path;
+        }
+        return folder+id+'.png';
+      }
+      const inline=/^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)$/i.exec(img.getAttribute('src'));
+      if(!inline) return '未导入图片';
+      return folder+'inline-'+require('crypto').createHash('sha256').update(Buffer.from(inline[2],'base64')).digest('hex').slice(0,20)+'.'+inline[1];
+    }});
+    const remote=converter.convert(item.data.note||'').markdown;
+    const local=splitFrontmatter(await this.getLiveMarkdownText(file)).body;
+    new NoteDifferences(this.app,file.basename,compareLines(remote,local)).open();
   }
 
   getActiveFile() {
@@ -1695,6 +1882,8 @@ class ZoteroJumpPastePlugin extends Plugin {
   // ---------- Pull ----------
 
   onunload() {
+    for(const action of this.noteActions.values()) action.remove();
+    this.noteActions=null;
     this.indexTask=null;
     this.picker?.close();
   }
@@ -2354,6 +2543,7 @@ class ZoteroJumpPasteSettingTab extends PluginSettingTab {
 
 module.exports = ZoteroJumpPastePlugin;
 module.exports._test = {
+  compareLines, itemUrl,
   folderChoices, folderTree, ZoteroLocalClient, noteSummary,
   pdfSelection,
   preparePushSource,
