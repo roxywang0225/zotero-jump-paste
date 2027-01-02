@@ -1,7 +1,7 @@
 {
   "id": "zotero-jump-paste",
   "name": "Zotero Jump Paste",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "minAppVersion": "1.4.0",
   "description": "粘贴 Zotero 批注保留跳转链接，并支持手动将整篇笔记从 Zotero 拉到 Obsidian、编辑后推回原笔记（可还原原生高亮）。",
   "author": "Codex",

@@ -20,6 +20,7 @@ const {
 } = require('obsidian');
 
 const DEFAULT_SETTINGS = {
+  hideZoteroUnderline: true,
   keepCitation: true,
   pushMode: 'highlight', // 'highlight' | 'link'
   pullFolder: 'Zotero Notes',
@@ -1582,9 +1583,38 @@ function itemUrl(lib, key, pdf=false) {
   return 'zotero://'+(pdf?'open-pdf':'select')+'/'+(lib.startsWith('groups/')?lib:'library')+'/items/'+key;
 }
 
+function excerptStyleExtension() {
+  const {Decoration, MatchDecorator, ViewPlugin}=require('@codemirror/view');
+  const matcher=new MatchDecorator({
+    regexp:/\[(?:\\[^\n]|[^\[\]\\\n])+\](?=\(zotero:\/\/open(?:-pdf)?\/)/gi,
+    decoration:Decoration.mark({class:'zjp-excerpt'}),
+  });
+  return ViewPlugin.fromClass(class {
+    constructor(view) { this.decorations=matcher.createDeco(view); }
+    update(update) { this.decorations=matcher.updateDeco(update,this.decorations); }
+  },{decorations:plugin=>plugin.decorations});
+}
+
 class ZoteroJumpPastePlugin extends Plugin {
+  updateExcerptStyle() {
+    const enabled=this.settings.hideZoteroUnderline!==false;
+    this.excerptExtensions.length=0;
+    if (enabled) this.excerptExtensions.push(excerptStyleExtension());
+    this.excerptStyle.textContent=enabled ? [
+      '.markdown-rendered a:is([href^="zotero://open/"],[href^="zotero://open-pdf/"])',
+      '.markdown-source-view .zjp-excerpt .cm-underline',
+      '.markdown-source-view .cm-underline:has(.zjp-excerpt)',
+      '.markdown-source-view .cm-underline.zjp-excerpt',
+    ].join(',')+' { text-decoration-line: none !important; }' : '';
+  }
+
   async onload() {
     await this.loadSettings();
+    this.excerptStyle=document.head.createEl('style');
+    this.register(()=>this.excerptStyle.remove());
+    this.excerptExtensions=[];
+    this.updateExcerptStyle();
+    this.registerEditorExtension(this.excerptExtensions);
     this.client = new ZoteroLocalClient(this);
     this.noteActions=new Map();
     const refresh=()=>this.syncNoteActions();
@@ -2625,6 +2655,16 @@ class ZoteroJumpPasteSettingTab extends PluginSettingTab {
       });
 
     containerEl.createEl('h3', { text: '粘贴批注设置' });
+    new Setting(containerEl)
+      .setName('隐藏 Zotero 摘录下划线')
+      .setDesc('在编辑和阅读时保留链接颜色及跳转，普通网页链接不受影响。')
+      .addToggle(toggle=>toggle.setValue(this.plugin.settings.hideZoteroUnderline!==false)
+        .onChange(async value=>{
+          this.plugin.settings.hideZoteroUnderline=value;
+          this.plugin.updateExcerptStyle();
+          this.app.workspace.updateOptions();
+          await this.plugin.saveSettings();
+        }));
     new Setting(containerEl)
       .setName('常规粘贴时保留条目后缀')
       .setDesc('Ctrl+V 使用此设置。Ctrl+Alt+V 仅保留跳转，Ctrl+Shift+V 粘贴纯文本或纯图片。在快捷键中搜索「粘贴 Zotero」可改绑，改绑后对应默认组合失效。')
