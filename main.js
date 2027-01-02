@@ -1627,7 +1627,13 @@ class ZoteroJumpPastePlugin extends Plugin {
 
     this.registerDomEvent(window,'keydown',event=>{
       const mode=specialPasteMode(event,this.app.hotkeyManager,this.manifest.id);
-      if (mode) this.pasteShortcut(mode,event);
+      if (!mode) return;
+      const view=this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (!view?.file || view.getMode()!=='source' || !view.editor ||
+          !view.contentEl.contains(event.target) || !event.target.closest?.('.cm-content')) return;
+      this.pendingPasteMode=mode;
+      window.clearTimeout(this.pendingPasteTimer);
+      this.pendingPasteTimer=window.setTimeout(()=>{this.pendingPasteMode=null;},800);
     },{capture:true});
     for (const [mode,id] of Object.entries(PASTE_COMMANDS)) {
       this.addCommand({
@@ -1962,10 +1968,13 @@ class ZoteroJumpPastePlugin extends Plugin {
     if (!event?.clipboardData || event.defaultPrevented) return;
     const view=this.app.workspace.getActiveViewOfType(MarkdownView);
     if (!view?.editor || !view.contentEl.contains(event.target)) return;
+    const mode=this.pendingPasteMode || 'default';
+    this.pendingPasteMode=null;
+    window.clearTimeout(this.pendingPasteTimer);
     const raw=event.clipboardData.getData('text/plain');
     const html=raw.trimStart().startsWith('[image]') ? '' : event.clipboardData.getData('text/html');
     const source=view.file && view.getMode()==='source' && event.target?.closest?.('.cm-editor');
-    return this.routePaste(view,raw,html,'default',source,()=>{
+    return this.routePaste(view,raw,html,mode,source,()=>{
       event.preventDefault();
       event.stopPropagation();
     });

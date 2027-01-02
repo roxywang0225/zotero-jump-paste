@@ -118,5 +118,10 @@ assert(outputs[1].markdown.endsWith(' 注释') && !outputs[1].markdown.includes(
 assert(api.areaTarget(outputs[1].dest.split('/').pop()));
 assert(!api.areaTarget(outputs[2].dest.split('/').pop()));
 assert(!/注释|书名|zotero:|TESTANN/.test(outputs[2].markdown));
+const areaView={editor:{getValue:()=>'',getCursor:()=>({line:0,ch:0}),getLine:()=>'',replaceRange:()=>{}},file:{}};
+let areaPasteMode;
+plugin.pasteAreas=async (_view,_clips,mode)=>{areaPasteMode=mode;};
+assert.strictEqual(plugin.routePaste(areaView,'[image] ([pdf]('+url+'))','', 'plain', true, ()=>{}),true);
+assert.strictEqual(areaPasteMode,'plain');
 console.log('ALL TESTS PASSED');
 
